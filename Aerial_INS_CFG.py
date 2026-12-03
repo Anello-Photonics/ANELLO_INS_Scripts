@@ -82,9 +82,9 @@ class MavlinkSerialPort():
         self.debug("Connecting with MAVLink to %s ..." % portname)
         self.mav = mavutil.mavlink_connection(portname, autoreconnect=True, baud=baudrate)
         self.mav.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_GENERIC, mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0)
-        self.mav.wait_heartbeat()
-        self.debug("HEARTBEAT OK\n")
-        self.debug("Locked serial device\n")
+        self.heartbeat = self.mav.wait_heartbeat(timeout=10)
+        if self.heartbeat is not None:
+            self.debug("HEARTBEAT OK\n")
 
     def debug(self, s, level=1):
         '''write some debug text'''
@@ -265,6 +265,13 @@ def ipv4_to_int32(ip_str):
 # ==================================================================================
 # Ethernet parameter setter
 # ==================================================================================
+def ethernet_param_values():
+    return {
+        name: value if name == "NET_CFG_PROTO" else ipv4_to_int32(value)
+        for name, value in eth_cfg.items()
+    }
+
+
 def set_ethernet_params(mav_serialport, timeout=1.0):
     """
     Sets Ethernet configuration parameters via MAVLink shell commands
@@ -274,16 +281,7 @@ def set_ethernet_params(mav_serialport, timeout=1.0):
     print("Setting Ethernet parameters...")
 
 
-    # Convert readable IPs into int32 values
-    converted = {}
-    for key, value in eth_cfg.items():
-        if key == "NET_CFG_PROTO":
-            converted[key] = value
-        else:
-            converted[key] = ipv4_to_int32(value)
-
-    # Send the commands
-    for name, val in converted.items():
+    for name, val in ethernet_param_values().items():
         print(f"\n[Setting] {name} = {val}")
 
         # wake shell
@@ -316,11 +314,91 @@ def set_ethernet_params(mav_serialport, timeout=1.0):
 
 
 
-if __name__ == "__main__":
+def read_parameter(mav, heartbeat, name):
+    system = heartbeat.get_srcSystem()
+    component = heartbeat.get_srcComponent()
+    for _ in range(2):
+        mav.mav.param_request_read_send(system, component, name.encode("ascii"), -1)
+        deadline = time.monotonic() + 1.0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            message = mav.recv_match(type="PARAM_VALUE", blocking=True, timeout=remaining)
+            if message is None:
+                break
+            if (message.param_id == name and message.get_srcSystem() == system
+                    and message.get_srcComponent() == component):
+                return message
+    return None
+
+
+def verify_parameters(mav, heartbeat, expected):
+    verified = True
+    protocol = mavutil.mavlink
+    for name, wanted in expected.items():
+        message = read_parameter(mav, heartbeat, name)
+        if message is None:
+            print(f"[FAIL] {name}: no response (expected {wanted})")
+            verified = False
+            continue
+
+        if message.param_type == protocol.MAV_PARAM_TYPE_INT32:
+            # PX4 sends INT32 bits in the float field. Read the wire bytes so
+            # values that look like NaNs as floats still compare exactly.
+            packet = message.get_msgbuf()
+            header_size = (protocol.HEADER_LEN_V2 if packet[0] == protocol.PROTOCOL_MARKER_V2
+                           else protocol.HEADER_LEN_V1)
+            actual = struct.unpack_from("<i", packet, header_size)[0]
+        elif message.param_type == protocol.MAV_PARAM_TYPE_REAL32:
+            actual = message.param_value
+            wanted = struct.unpack("<f", struct.pack("<f", wanted))[0]
+        else:
+            print(f"[FAIL] {name}: unsupported MAVLink type {message.param_type}")
+            verified = False
+            continue
+
+        if actual != wanted:
+            print(f"[FAIL] {name}: expected {wanted}, read {actual}")
+            verified = False
+
+    if verified:
+        print(f"[OK] Verified {len(expected)} parameters.")
+    return verified
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Apply and verify Aerial INS settings over MAVLink.")
+    parser.add_argument("--verify-only", action="store_true",
+                        help="Check live settings against this file without changing INS parameters.")
+    args = parser.parse_args()
+
+    expected = {}
+    for command in lever_arm_cmds:
+        _, _, name, value = command.split()
+        expected[name] = float(value)
+    expected.update(ethernet_param_values())
+
     mav_serialport = MavlinkSerialPort("udp:0.0.0.0:14550", 57600, devnum=10)
-    time.sleep(0.5)
-    set_lever_arms(mav_serialport)
-    time.sleep(0.5)
-    set_ethernet_params(mav_serialport)
-    time.sleep(0.5)
-    mav_serialport.close()
+    try:
+        if mav_serialport.heartbeat is None:
+            print("[FAIL] No MAVLink heartbeat from the INS.")
+            return 1
+
+        if not args.verify_only:
+            try:
+                time.sleep(0.5)
+                set_lever_arms(mav_serialport)
+                time.sleep(0.5)
+                set_ethernet_params(mav_serialport)
+                time.sleep(0.5)
+            finally:
+                mav_serialport.close()
+
+        return 0 if verify_parameters(mav_serialport.mav, mav_serialport.heartbeat, expected) else 1
+    finally:
+        mav_serialport.mav.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
